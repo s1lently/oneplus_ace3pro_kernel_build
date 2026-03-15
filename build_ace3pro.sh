@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# build_ace3pro.sh — OnePlus Ace 3 Pro (SM8650), Android 15, kernel build
+# Usage: ./build_ace3pro.sh
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+WORKSPACE="$SCRIPT_DIR/kernel_workspace"
+PLATFORM_DIR="$WORKSPACE/kernel_platform"
+KERNEL_DIR="$PLATFORM_DIR/common"
+OUT_DIR="$KERNEL_DIR/out"
+
+BRANCH="oneplus/sm8650_v_15.0.0_ace_3_pro"
+LOCALVERSION="-android15-8-o-ace3pro"
+
+# ── OnePlus official repos ────────────────────────────────────
+COMMON_REPO="https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8650"
+MSM_REPO="https://github.com/OnePlusOSS/android_kernel_oneplus_sm8650"
+MODULES_REPO="https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8650"
+
+CLANG_ARM64_URL="https://github.com/s1lently/llvm-project/releases/download/r510928-arm64/aosp-clang-r510928-arm64-kernel.tar.gz"
+CLANG_X86_64_URL="https://github.com/s1lently/llvm-project/releases/download/r510928-arm64/aosp-clang-r510928-x86_64-kernel.tar.gz"
+
+# ── Colors ────────────────────────────────────────────────────
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
+log()  { echo -e "${GREEN}[build]${NC} $*"; }
+warn() { echo -e "${YELLOW}[warn]${NC} $*"; }
+die()  { echo -e "${RED}[error]${NC} $*"; exit 1; }
+
+clone_if_missing() {
+    local repo="$1" dest="$2" branch="$3"
+    if [[ ! -d "$dest/.git" ]]; then
+        log "Cloning $(basename "$dest") @ $branch ..."
+        git clone --depth 1 -b "$branch" "$repo" "$dest" 2>&1 | tail -1
+    else
+        log "$(basename "$dest") already exists, skipping"
+    fi
+}
+
+# ── Dependencies ──────────────────────────────────────────────
+JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
+ARCH=$(uname -m)
+
+log "=== OnePlus Ace 3 Pro Kernel Build ==="
+log "Branch: $BRANCH"
+log "Host: $(uname -s) $ARCH, $JOBS cores"
+
+PLATFORM="x86_64"
+if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
+    PLATFORM="arm64"
+fi
+
+MISSING=()
+for cmd in make bc flex bison cpio gcc g++ curl git; do
+    command -v $cmd &>/dev/null || MISSING+=("$cmd")
+done
+if ! pahole --version &>/dev/null; then
+    MISSING+=("pahole")
+fi
+if [[ ${#MISSING[@]} -gt 0 ]]; then
+    log "Installing: ${MISSING[*]}"
+    if command -v apt-get &>/dev/null; then
+        SUDO=""
+        [[ $(id -u) -ne 0 ]] && SUDO="sudo"
+        $SUDO apt-get update -qq && $SUDO apt-get install -y -qq \
+            build-essential bc flex bison cpio dwarves libssl-dev libelf-dev python3 curl git 2>&1 | tail -1
+    else
+        die "Missing: ${MISSING[*]}. Install manually."
+    fi
+fi
+
+# ── Clone sources ─────────────────────────────────────────────
+mkdir -p "$PLATFORM_DIR"
+clone_if_missing "$COMMON_REPO"  "$KERNEL_DIR"               "$BRANCH"
+clone_if_missing "$MSM_REPO"     "$PLATFORM_DIR/msm-kernel"  "$BRANCH"
+clone_if_missing "$MODULES_REPO" "$WORKSPACE/modules_and_devicetree" "$BRANCH"
+
+# ── Toolchain ─────────────────────────────────────────────────
+AOSP_CLANG="$HOME/aosp-clang-r510928/bin"
+PAHOLE_CMD="pahole"
+
+if [[ ! -f "$AOSP_CLANG/clang" ]]; then
+    if [[ "$PLATFORM" == "arm64" ]]; then
+        CLANG_URL="$CLANG_ARM64_URL"
+    else
+        CLANG_URL="$CLANG_X86_64_URL"
+    fi
+    log "Downloading $PLATFORM Clang..."
+    curl -L "$CLANG_URL" -o /tmp/aosp-clang.tar.gz
+    rm -rf "$HOME/aosp-clang-r510928" "$HOME/clang-kernel-only"
+    tar xzf /tmp/aosp-clang.tar.gz -C "$HOME"
+    mv "$HOME/clang-kernel-only" "$HOME/aosp-clang-r510928"
+    rm -f /tmp/aosp-clang.tar.gz
+    log "Clang installed"
+fi
+export PATH="$AOSP_CLANG:$PATH"
+
+log "Clang: $(clang --version | head -1)"
+
+# ── Configure ─────────────────────────────────────────────────
+DEFCONFIG="$KERNEL_DIR/arch/arm64/configs/gki_defconfig"
+if [[ ! -f "$DEFCONFIG" ]]; then
+    die "gki_defconfig not found at $DEFCONFIG"
+fi
+
+log "Configuring..."
+rm -rf "$OUT_DIR"
+mkdir -p "$OUT_DIR"
+cp "$DEFCONFIG" "$OUT_DIR/.config"
+
+# Patch config for loadable module support
+sed -i 's/CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' "$OUT_DIR/.config"
+sed -i "s|CONFIG_LOCALVERSION=.*|CONFIG_LOCALVERSION=\"$LOCALVERSION\"|"      "$OUT_DIR/.config"
+sed -i 's/CONFIG_TRIM_UNUSED_KSYMS=y/# CONFIG_TRIM_UNUSED_KSYMS is not set/' "$OUT_DIR/.config"
+sed -i '/CONFIG_UNUSED_KSYMS_WHITELIST/d'                                      "$OUT_DIR/.config"
+sed -i 's/CONFIG_MODULE_SIG_PROTECT=y/# CONFIG_MODULE_SIG_PROTECT is not set/' "$OUT_DIR/.config"
+sed -i 's/CONFIG_MODULE_SCMVERSION=y/# CONFIG_MODULE_SCMVERSION is not set/'   "$OUT_DIR/.config"
+
+make -j"$JOBS" LLVM=1 ARCH=arm64 CC=clang LD=ld.lld HOSTLD=ld.lld \
+    PAHOLE="$PAHOLE_CMD" O=out -C "$KERNEL_DIR" olddefconfig
+
+# ── Build ─────────────────────────────────────────────────────
+log "Building with $JOBS threads..."
+make -j"$JOBS" LLVM=1 ARCH=arm64 CC=clang LD=ld.lld HOSTLD=ld.lld \
+    PAHOLE="$PAHOLE_CMD" O=out -C "$KERNEL_DIR" all
+
+IMAGE="$OUT_DIR/arch/arm64/boot/Image"
+[[ -f "$IMAGE" ]] || die "Build failed: Image not generated"
+SIZE=$(du -sh "$IMAGE" | cut -f1)
+log "Image: $IMAGE ($SIZE)"
+log "vermagic: $(strings "$IMAGE" | grep 'Linux version' | head -1)"
+log "=== Build complete ==="
